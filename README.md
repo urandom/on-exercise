@@ -50,6 +50,10 @@ The plan goes to stdout. The run log (JSON lines) goes to stderr.
    Nothing is repeated, and no duplicate account is created.
 3. Apply once more. `No changes.`
 
+### Fetching the HR snapshot from a server
+
+With `-hr-url` instead of `-hr`, the snapshot is fetched from a server, and the reconciler runs every `-interval` until it is stopped. If `-token-file` is given, the token in it is sent as a bearer token. The file is read again before every request, because the platform replaces the token before it expires. This tries out the authentication described in the production notes, in a local Kubernetes cluster that is set up in the wi-lab repository.
+
 ### Assumptions
 
 - The policy is the current snapshot of managed groups. Removing a group from

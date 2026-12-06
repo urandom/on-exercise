@@ -17,7 +17,6 @@ import (
 
 	"github.com/urandom/on-exercise/internal/app"
 	"github.com/urandom/on-exercise/internal/hr"
-	"github.com/urandom/on-exercise/internal/policy"
 	"github.com/urandom/on-exercise/internal/state"
 	"github.com/urandom/on-exercise/internal/store"
 )
@@ -31,9 +30,11 @@ var (
 		"and run every -interval until stopped")
 	fTokenFile = flag.String("token-file", "", "send the token in `FILE` as a bearer token with every "+
 		"-hr-url request; the file is re-read before each request")
-	fInterval = flag.Duration("interval", time.Minute, "time between runs with -hr-url; 0 runs once")
-	fGCP      = flag.Bool("gcp", false, "use a GCP metadata ID token for each -hr-url request")
-	fAppGCS   = flag.String("app-gcs", "", "GCS URI for persistent application state (mutually exclusive with -app)")
+	fInterval      = flag.Duration("interval", time.Minute, "time between runs with -hr-url; 0 runs once")
+	fGCP           = flag.Bool("gcp", false, "use a GCP metadata ID token for each -hr-url request")
+	fAppGCS        = flag.String("app-gcs", "", "GCS URI for persistent application state (mutually exclusive with -app)")
+	fPlanGCSPrefix = flag.String("plan-gcs-prefix", "", "GCS prefix for immutable stored plans")
+	fExecPlan      = flag.String("exec", "", "execute a stored plan by its 32-character plan ID")
 
 	// Input files, opened and validated during flag parsing.
 	hrFile, appFile, policyFile *os.File
@@ -78,6 +79,16 @@ func start() error {
 		os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var plans *store.GCSPlanStore
+	if *fPlanGCSPrefix != "" {
+		var err error
+		plans, err = store.NewGCSPlanStore(ctx, *fPlanGCSPrefix)
+		if err != nil {
+			return err
+		}
+		defer plans.Close()
+	}
+
 	if *fAppGCS != "" {
 		appStore, err := store.NewGCSStore(ctx, *fAppGCS)
 		if err != nil {
@@ -88,31 +99,31 @@ func start() error {
 		if *fHRURL == "" {
 			defer hrFile.Close()
 			defer policyFile.Close()
-			return run(ctx, hr.NewLoader(hrFile), appStore, policyFile)
+			return runConfigured(ctx, hr.NewLoader(hrFile), appStore, policyFile, plans)
 		}
 
 		remote := newRemoteHR()
 		if *fInterval == 0 {
 			defer policyFile.Close()
-			return run(ctx, remote, appStore, policyFile)
+			return runConfigured(ctx, remote, appStore, policyFile, plans)
 		}
-		return loopGCS(ctx, remote, appStore)
+		return loopGCS(ctx, remote, appStore, plans)
 	}
 
 	if *fHRURL == "" {
 		defer hrFile.Close()
 		defer appFile.Close()
 		defer policyFile.Close()
-		return run(ctx, hr.NewLoader(hrFile), store.NewJSONStore(appFile), policyFile)
+		return runConfigured(ctx, hr.NewLoader(hrFile), store.NewJSONStore(appFile), policyFile, plans)
 	}
 
 	remote := newRemoteHR()
 	if *fInterval == 0 {
 		defer appFile.Close()
 		defer policyFile.Close()
-		return run(ctx, remote, store.NewJSONStore(appFile), policyFile)
+		return runConfigured(ctx, remote, store.NewJSONStore(appFile), policyFile, plans)
 	}
-	return loop(ctx, remote)
+	return loop(ctx, remote, plans)
 }
 
 func newRemoteHR() remoteHR {
@@ -124,7 +135,7 @@ func newRemoteHR() remoteHR {
 	}
 }
 
-func loopGCS(ctx context.Context, employees employeeLoader, appStore store.Store) error {
+func loopGCS(ctx context.Context, employees employeeLoader, appStore store.Store, plans *store.GCSPlanStore) error {
 	policyPath := policyFile.Name()
 	policyFile.Close()
 
@@ -133,7 +144,7 @@ func loopGCS(ctx context.Context, employees employeeLoader, appStore store.Store
 	for {
 		policyF, err := openRegular(policyPath)
 		if err == nil {
-			err = run(ctx, employees, appStore, policyF)
+			err = runConfigured(ctx, employees, appStore, policyF, plans)
 			policyF.Close()
 		}
 		if err != nil && ctx.Err() == nil {
@@ -151,7 +162,7 @@ func loopGCS(ctx context.Context, employees employeeLoader, appStore store.Store
 // loop runs the reconciler now and then every -interval until ctx is
 // cancelled. A failed run is logged and the next one still happens: the next
 // run re-plans from the saved state, like a manual rerun would.
-func loop(ctx context.Context, employees employeeLoader) error {
+func loop(ctx context.Context, employees employeeLoader, plans *store.GCSPlanStore) error {
 	// The handles opened during flag parsing only validated the paths. Each
 	// run reopens them, because the loaders read a file once and -apply
 	// replaces the app file with a new one.
@@ -163,7 +174,7 @@ func loop(ctx context.Context, employees employeeLoader) error {
 	defer ticker.Stop()
 
 	for {
-		if err := runFromPaths(ctx, employees, appPath, policyPath); err != nil && ctx.Err() == nil {
+		if err := runFromPaths(ctx, employees, appPath, policyPath, plans); err != nil && ctx.Err() == nil {
 			slog.Error("Run failed; retrying next interval", slog.String("error", err.Error()))
 		}
 
@@ -175,7 +186,7 @@ func loop(ctx context.Context, employees employeeLoader) error {
 	}
 }
 
-func runFromPaths(ctx context.Context, employees employeeLoader, appPath, policyPath string) error {
+func runFromPaths(ctx context.Context, employees employeeLoader, appPath, policyPath string, plans *store.GCSPlanStore) error {
 	appF, err := openRegular(appPath)
 	if err != nil {
 		return err
@@ -188,17 +199,12 @@ func runFromPaths(ctx context.Context, employees employeeLoader, appPath, policy
 	}
 	defer policyF.Close()
 
-	return run(ctx, employees, store.NewJSONStore(appF), policyF)
+	return runConfigured(ctx, employees, store.NewJSONStore(appF), policyF, plans)
 }
 
 // run performs one reconciliation and prints its plan.
 func run(ctx context.Context, employees employeeLoader, appStore store.Store, policyF *os.File) error {
-	reconciler := app.New(
-		failingStore{Store: appStore, target: state.EmployeeID(*fFailOn)},
-		employees,
-		policy.NewLoader(policyF),
-		slog.New(slog.NewJSONHandler(os.Stderr, nil)),
-	)
+	reconciler := newReconciler(appStore, employees, policyF)
 
 	res, runErr := reconciler.Run(ctx, *fApply)
 
@@ -222,6 +228,10 @@ func run(ctx context.Context, employees employeeLoader, appStore store.Store, po
 // printResult writes the run's plan to w, prefixed with the run ID and mode
 // and, for an apply with actions, followed by whether it completed.
 func printResult(w io.Writer, res app.Result, apply, succeeded bool) error {
+	return printResultWithRetryHint(w, res, apply, succeeded, "")
+}
+
+func printResultWithRetryHint(w io.Writer, res app.Result, apply, succeeded bool, retryHint string) error {
 	mode := "plan only, nothing written; rerun with -apply to apply it"
 	if apply {
 		mode = "apply"
@@ -242,6 +252,9 @@ func printResult(w io.Writer, res app.Result, apply, succeeded bool) error {
 	if !succeeded {
 		status = "Apply failed; actions after the failed one were not attempted. " +
 			"Fix the cause and rerun to complete the remaining actions."
+		if retryHint != "" {
+			status = retryHint
+		}
 	}
 	_, err := fmt.Fprintln(w, status)
 
@@ -297,6 +310,31 @@ func validateArgs() error {
 			if set[name] {
 				errs = append(errs, fmt.Errorf("-%s requires -hr-url", name))
 			}
+		}
+	}
+
+	if *fPlanGCSPrefix != "" {
+		if err := store.ValidateGCSPlanPrefix(*fPlanGCSPrefix); err != nil {
+			errs = append(errs, fmt.Errorf("-plan-gcs-prefix: %w", err))
+		}
+		if *fApply {
+			errs = append(errs, errors.New("-plan-gcs-prefix and -apply cannot be combined; execute the stored plan with -exec"))
+		}
+	}
+	if set["exec"] && *fExecPlan == "" {
+		errs = append(errs, errors.New("-exec requires a plan ID"))
+	}
+	if *fExecPlan != "" {
+		if *fPlanGCSPrefix == "" {
+			errs = append(errs, errors.New("-exec requires -plan-gcs-prefix"))
+		} else if err := store.ValidatePlanID(*fExecPlan); err != nil {
+			errs = append(errs, fmt.Errorf("-exec: %w", err))
+		}
+		if *fApply {
+			errs = append(errs, errors.New("-exec and -apply cannot be combined"))
+		}
+		if set["hr-url"] && *fInterval != 0 {
+			errs = append(errs, errors.New("-exec with -hr-url requires -interval=0s"))
 		}
 	}
 
@@ -387,7 +425,8 @@ func usage() {
 
 Prints a read-only plan by default. Changes are only written to application
 state when -apply is given. Use -app for a local JSON file or -app-gcs for a
-persistent GCS object.
+persistent GCS object. Use -plan-gcs-prefix to save immutable plans in GCS,
+then -exec PLAN_ID to apply one after its input hashes are checked.
 
 With -hr-url, the HR snapshot is fetched from a server instead of a file.
 The reconciler runs every -interval; use -interval=0s to run once. Use -gcp
@@ -398,6 +437,8 @@ Usage:
   %[1]s -hr FILE (-app FILE | -app-gcs gs://BUCKET/OBJECT) -policy FILE [-apply]
   %[1]s -hr-url URL [-token-file FILE | -gcp] [-interval DURATION]
       (-app FILE | -app-gcs gs://BUCKET/OBJECT) -policy FILE [-apply]
+      ... -plan-gcs-prefix gs://BUCKET/PREFIX
+      ... -plan-gcs-prefix gs://BUCKET/PREFIX -exec PLAN_ID
 
 Examples:
   %[1]s -hr hr.json -app app.json -policy policy.json          # show plan
@@ -410,6 +451,13 @@ Examples:
   %[1]s -hr-url https://hr-server-...run.app/snapshot -gcp -interval=0s \
       -app-gcs gs://bucket/reconciler/app.json -policy policy.json
                                      # one GCP-authenticated plan run with persistent state
+  %[1]s -hr-url https://hr-server-...run.app/snapshot -gcp -interval=0s \
+      -app-gcs gs://bucket/state/app.json -plan-gcs-prefix gs://bucket/plans
+                                     # save an immutable plan and print its ID
+  %[1]s -hr-url https://hr-server-...run.app/snapshot -gcp -interval=0s \
+      -app-gcs gs://bucket/state/app.json -plan-gcs-prefix gs://bucket/plans \
+      -exec 0123456789abcdef0123456789abcdef
+                                     # verify current input hashes, then execute that plan
 
 Flags:
 `, name)

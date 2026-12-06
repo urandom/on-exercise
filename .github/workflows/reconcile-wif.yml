@@ -1,0 +1,87 @@
+name: reconcile-wif
+
+on:
+  push:
+    branches: [feat/gcp-hr-url-auth]
+    paths: [.github/workflows/reconcile-wif.yml]
+  workflow_dispatch:
+    inputs:
+      exec_plan_id:
+        description: Stored plan ID to execute (empty = save a new plan)
+        required: false
+        default: ""
+
+# Nothing by default; the job opts in to exactly what it needs.
+permissions: {}
+
+# Never run two reconcilers against the same state at once.
+concurrency:
+  group: reconcile-wif
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      WIF_PROVIDER: projects/283783387096/locations/global/workloadIdentityPools/github-actions/providers/on-exercise
+      HR_CLIENT_SA: hr-client-sa@wi-lab.iam.gserviceaccount.com
+      # No path: this is also the ID token audience.
+      HR_URL: https://hr-server-4vdtnot5uq-uc.a.run.app
+      STATE_URI: gs://wi-lab-hr-state-d80b7d7b/app.json
+      PLAN_PREFIX: gs://wi-lab-hr-plan-d80b7d7b/plans
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # Build before authenticating, so no credentials exist during the build.
+      - name: Build reconciler
+        run: go build -o "$RUNNER_TEMP/reconcile" ./cmd/app
+
+      # Exchanges the GitHub OIDC token for a federated token, then:
+      # - writes an external_account ADC file (used by the GCS client), and
+      # - mints an ID token for the HR service as hr-client-sa.
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.HR_CLIENT_SA }}
+          token_format: id_token
+          id_token_audience: ${{ env.HR_URL }}
+          id_token_include_email: true
+
+      # -gcp reads the metadata server, which runners lack; use -token-file.
+      - name: Write HR ID token
+        env:
+          ID_TOKEN: ${{ steps.auth.outputs.id_token }}
+        run: |
+          umask 077
+          printf '%s' "$ID_TOKEN" > "$RUNNER_TEMP/hr-id-token"
+
+      - name: Run reconciler
+        env:
+          EXEC_PLAN_ID: ${{ inputs.exec_plan_id }}
+        run: |
+          args=(
+            -hr-url "$HR_URL/snapshot"
+            -token-file "$RUNNER_TEMP/hr-id-token"
+            -interval=0s
+            -app-gcs "$STATE_URI"
+            -policy policy.json
+            -plan-gcs-prefix "$PLAN_PREFIX"
+          )
+          if [ -n "$EXEC_PLAN_ID" ]; then
+            args+=(-exec "$EXEC_PLAN_ID")
+          fi
+          "$RUNNER_TEMP/reconcile" "${args[@]}"
+
+      - name: Remove HR ID token
+        if: always()
+        run: rm -f "$RUNNER_TEMP/hr-id-token"

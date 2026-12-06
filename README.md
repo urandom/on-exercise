@@ -50,6 +50,10 @@ The plan goes to stdout. The run log (JSON lines) goes to stderr.
    Nothing is repeated, and no duplicate account is created.
 3. Apply once more. `No changes.`
 
+### Fetching the HR snapshot from a server
+
+With `-hr-url` instead of `-hr`, the snapshot is fetched from a server and the reconciler runs every `-interval` until stopped. If `-token-file` is given, its bearer token is re-read before every request so a rotated Kubernetes token is picked up. Alternatively, `-gcp` obtains an ID token from the GCP metadata server for the HR service audience. These authentication options cannot be combined. Set `-interval=0s` to run once, as for a Cloud Run Job. The `wi-lab` repository contains the matching Kubernetes and GCP lab configurations.
+
 ### Assumptions
 
 - The policy is the current snapshot of managed groups. Removing a group from

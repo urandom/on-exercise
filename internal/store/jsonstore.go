@@ -30,6 +30,15 @@ var (
 	ErrNotLoaded = errors.New("state not loaded")
 )
 
+// Store is the application state contract shared by local and remote backends.
+type Store interface {
+	Load(context.Context) (state.Accounts, error)
+	CreateAccount(context.Context, state.EmployeeID) error
+	SetEnabled(context.Context, state.EmployeeID, bool) error
+	AddGroup(context.Context, state.EmployeeID, state.Group) error
+	RemoveGroup(context.Context, state.EmployeeID, state.Group) error
+}
+
 type record struct {
 	EmployeeID *state.EmployeeID `json:"employee_id"`
 	Enabled    *bool             `json:"enabled"`

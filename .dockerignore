@@ -1,0 +1,5 @@
+.git
+bin
+demo/hr.json
+Dockerfile
+.dockerignore

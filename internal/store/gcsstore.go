@@ -36,8 +36,15 @@ func (o cloudStateObject) Read(ctx context.Context) (io.ReadCloser, int64, error
 	return r, r.Attrs.Generation, nil
 }
 
+func writeCondition(generation int64) storage.Conditions {
+	if generation == 0 {
+		return storage.Conditions{DoesNotExist: true}
+	}
+	return storage.Conditions{GenerationMatch: generation}
+}
+
 func (o cloudStateObject) Write(ctx context.Context, data []byte, generation int64) (int64, error) {
-	w := o.object.If(storage.Conditions{GenerationMatch: generation}).NewWriter(ctx)
+	w := o.object.If(writeCondition(generation)).NewWriter(ctx)
 	if _, err := w.Write(data); err != nil {
 		_ = w.Close()
 		return 0, err

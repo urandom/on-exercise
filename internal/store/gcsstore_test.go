@@ -86,6 +86,18 @@ func TestGCSStoreFirstWriteDoesNotReplaceConcurrentCreate(t *testing.T) {
 	}
 }
 
+func TestWriteConditionUsesDoesNotExistForFirstWrite(t *testing.T) {
+	first := writeCondition(0)
+	if !first.DoesNotExist || first.GenerationMatch != 0 {
+		t.Errorf("first-write condition = %#v, want DoesNotExist", first)
+	}
+
+	existing := writeCondition(17)
+	if existing.DoesNotExist || existing.GenerationMatch != 17 {
+		t.Errorf("existing-object condition = %#v, want GenerationMatch 17", existing)
+	}
+}
+
 func TestGCSStoreWritesAndRefreshesGeneration(t *testing.T) {
 	object := &fakeStateObject{
 		data:       []byte(`[{"employee_id":"E001","enabled":true,"groups":["retail"]}]`),

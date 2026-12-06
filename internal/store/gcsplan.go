@@ -20,7 +20,7 @@ type cloudPlanObjects struct {
 }
 
 func (o cloudPlanObjects) Create(ctx context.Context, name string, data []byte) error {
-	w := o.bucket.Object(name).If(storage.Conditions{GenerationMatch: 0}).NewWriter(ctx)
+	w := o.bucket.Object(name).If(storage.Conditions{DoesNotExist: true}).NewWriter(ctx)
 	if _, err := w.Write(data); err != nil {
 		_ = w.Close()
 		return err

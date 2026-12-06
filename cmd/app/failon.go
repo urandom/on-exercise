@@ -12,7 +12,7 @@ import (
 var errInjected = errors.New("injected write failure (-fail-on)")
 
 type failingStore struct {
-	*store.JSONStore
+	store.Store
 	target state.EmployeeID
 }
 
@@ -29,7 +29,7 @@ func (s failingStore) CreateAccount(ctx context.Context, id state.EmployeeID) er
 		return err
 	}
 
-	return s.JSONStore.CreateAccount(ctx, id)
+	return s.Store.CreateAccount(ctx, id)
 }
 
 func (s failingStore) SetEnabled(ctx context.Context, id state.EmployeeID, enabled bool) error {
@@ -37,7 +37,7 @@ func (s failingStore) SetEnabled(ctx context.Context, id state.EmployeeID, enabl
 		return err
 	}
 
-	return s.JSONStore.SetEnabled(ctx, id, enabled)
+	return s.Store.SetEnabled(ctx, id, enabled)
 }
 
 func (s failingStore) AddGroup(ctx context.Context, id state.EmployeeID, group state.Group) error {
@@ -45,7 +45,7 @@ func (s failingStore) AddGroup(ctx context.Context, id state.EmployeeID, group s
 		return err
 	}
 
-	return s.JSONStore.AddGroup(ctx, id, group)
+	return s.Store.AddGroup(ctx, id, group)
 }
 
 func (s failingStore) RemoveGroup(ctx context.Context, id state.EmployeeID, group state.Group) error {
@@ -53,5 +53,5 @@ func (s failingStore) RemoveGroup(ctx context.Context, id state.EmployeeID, grou
 		return err
 	}
 
-	return s.JSONStore.RemoveGroup(ctx, id, group)
+	return s.Store.RemoveGroup(ctx, id, group)
 }

@@ -33,6 +33,7 @@ var (
 		"-hr-url request; the file is re-read before each request")
 	fInterval = flag.Duration("interval", time.Minute, "time between runs with -hr-url; 0 runs once")
 	fGCP      = flag.Bool("gcp", false, "use a GCP metadata ID token for each -hr-url request")
+	fAppGCS   = flag.String("app-gcs", "", "GCS URI for persistent application state (mutually exclusive with -app)")
 
 	// Input files, opened and validated during flag parsing.
 	hrFile, appFile, policyFile *os.File
@@ -48,7 +49,7 @@ type employeeLoader interface {
 
 func init() {
 	flag.Func("hr", "path to the HR snapshot JSON file (required unless -hr-url is set)", fileFlag(&hrFile))
-	flag.Func("app", "path to the application state JSON file (required)", fileFlag(&appFile))
+	flag.Func("app", "path to the application state JSON file (mutually exclusive with -app-gcs)", fileFlag(&appFile))
 	flag.Func("policy", "path to the department to group policy JSON file (required)", fileFlag(&policyFile))
 
 	flag.Usage = usage
@@ -77,26 +78,74 @@ func start() error {
 		os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if *fAppGCS != "" {
+		appStore, err := store.NewGCSStore(ctx, *fAppGCS)
+		if err != nil {
+			return err
+		}
+		defer appStore.Close()
+
+		if *fHRURL == "" {
+			defer hrFile.Close()
+			defer policyFile.Close()
+			return run(ctx, hr.NewLoader(hrFile), appStore, policyFile)
+		}
+
+		remote := newRemoteHR()
+		if *fInterval == 0 {
+			defer policyFile.Close()
+			return run(ctx, remote, appStore, policyFile)
+		}
+		return loopGCS(ctx, remote, appStore)
+	}
+
 	if *fHRURL == "" {
 		defer hrFile.Close()
 		defer appFile.Close()
 		defer policyFile.Close()
-
-		return run(ctx, hr.NewLoader(hrFile), appFile, policyFile)
+		return run(ctx, hr.NewLoader(hrFile), store.NewJSONStore(appFile), policyFile)
 	}
 
-	remote := remoteHR{
+	remote := newRemoteHR()
+	if *fInterval == 0 {
+		defer appFile.Close()
+		defer policyFile.Close()
+		return run(ctx, remote, store.NewJSONStore(appFile), policyFile)
+	}
+	return loop(ctx, remote)
+}
+
+func newRemoteHR() remoteHR {
+	return remoteHR{
 		url:       *fHRURL,
 		tokenFile: *fTokenFile,
 		gcp:       *fGCP,
 		client:    &http.Client{Timeout: httpTimeout},
 	}
-	if *fInterval == 0 {
-		defer appFile.Close()
-		defer policyFile.Close()
-		return run(ctx, remote, appFile, policyFile)
+}
+
+func loopGCS(ctx context.Context, employees employeeLoader, appStore store.Store) error {
+	policyPath := policyFile.Name()
+	policyFile.Close()
+
+	ticker := time.NewTicker(*fInterval)
+	defer ticker.Stop()
+	for {
+		policyF, err := openRegular(policyPath)
+		if err == nil {
+			err = run(ctx, employees, appStore, policyF)
+			policyF.Close()
+		}
+		if err != nil && ctx.Err() == nil {
+			slog.Error("Run failed; retrying next interval", slog.String("error", err.Error()))
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
 	}
-	return loop(ctx, remote)
 }
 
 // loop runs the reconciler now and then every -interval until ctx is
@@ -139,13 +188,13 @@ func runFromPaths(ctx context.Context, employees employeeLoader, appPath, policy
 	}
 	defer policyF.Close()
 
-	return run(ctx, employees, appF, policyF)
+	return run(ctx, employees, store.NewJSONStore(appF), policyF)
 }
 
 // run performs one reconciliation and prints its plan.
-func run(ctx context.Context, employees employeeLoader, appF, policyF *os.File) error {
+func run(ctx context.Context, employees employeeLoader, appStore store.Store, policyF *os.File) error {
 	reconciler := app.New(
-		failingStore{JSONStore: store.NewJSONStore(appF), target: state.EmployeeID(*fFailOn)},
+		failingStore{Store: appStore, target: state.EmployeeID(*fFailOn)},
 		employees,
 		policy.NewLoader(policyF),
 		slog.New(slog.NewJSONHandler(os.Stderr, nil)),
@@ -207,7 +256,7 @@ func validateArgs() error {
 	required := []struct {
 		name string
 		file *os.File
-	}{{"app", appFile}, {"policy", policyFile}}
+	}{{"policy", policyFile}}
 
 	set := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
@@ -222,6 +271,15 @@ func validateArgs() error {
 	for _, r := range required {
 		if r.file == nil {
 			errs = append(errs, fmt.Errorf("-%s is required", r.name))
+		}
+	}
+	if appFile != nil && *fAppGCS != "" {
+		errs = append(errs, errors.New("-app and -app-gcs are mutually exclusive"))
+	} else if appFile == nil && *fAppGCS == "" {
+		errs = append(errs, errors.New("-app or -app-gcs is required"))
+	} else if *fAppGCS != "" {
+		if err := store.ValidateGCSURI(*fAppGCS); err != nil {
+			errs = append(errs, fmt.Errorf("-app-gcs: %w", err))
 		}
 	}
 
@@ -327,8 +385,9 @@ func usage() {
 
 	fmt.Fprintf(out, `Reconcile application access with the HR snapshot and department policy.
 
-Prints a read-only plan by default. Changes are only written to the
-application state file when -apply is given.
+Prints a read-only plan by default. Changes are only written to application
+state when -apply is given. Use -app for a local JSON file or -app-gcs for a
+persistent GCS object.
 
 With -hr-url, the HR snapshot is fetched from a server instead of a file.
 The reconciler runs every -interval; use -interval=0s to run once. Use -gcp
@@ -336,9 +395,9 @@ for an ID token from the GCP metadata server, or -token-file for a bearer token
 file (these authentication options are mutually exclusive).
 
 Usage:
-  %[1]s -hr FILE -app FILE -policy FILE [-apply] [-fail-on EMPLOYEE_ID]
+  %[1]s -hr FILE (-app FILE | -app-gcs gs://BUCKET/OBJECT) -policy FILE [-apply]
   %[1]s -hr-url URL [-token-file FILE | -gcp] [-interval DURATION]
-      -app FILE -policy FILE [-apply] [-fail-on EMPLOYEE_ID]
+      (-app FILE | -app-gcs gs://BUCKET/OBJECT) -policy FILE [-apply]
 
 Examples:
   %[1]s -hr hr.json -app app.json -policy policy.json          # show plan
@@ -349,8 +408,8 @@ Examples:
       -interval 30s -app app.json -policy policy.json
                                      # plan every 30s against the HR server
   %[1]s -hr-url https://hr-server-...run.app/snapshot -gcp -interval=0s \
-      -app app.json -policy policy.json
-                                     # one GCP-authenticated plan run
+      -app-gcs gs://bucket/reconciler/app.json -policy policy.json
+                                     # one GCP-authenticated plan run with persistent state
 
 Flags:
 `, name)

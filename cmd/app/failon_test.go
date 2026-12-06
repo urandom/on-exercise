@@ -29,7 +29,7 @@ func newFailingStore(t *testing.T, target string) (failingStore, string) {
 	}
 	t.Cleanup(func() { f.Close() })
 
-	s := failingStore{JSONStore: store.NewJSONStore(f), target: state.EmployeeID(target)}
+	s := failingStore{Store: store.NewJSONStore(f), target: state.EmployeeID(target)}
 	if _, err := s.Load(t.Context()); err != nil {
 		t.Fatal(err)
 	}

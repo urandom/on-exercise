@@ -4,8 +4,8 @@ FROM golang:1.27 AS build
 WORKDIR /src
 
 # Download dependencies first so this layer is cached until go.mod/go.sum
-# change. go.sum is optional: the module has no dependencies yet.
-COPY go.mod ./
+# change.
+COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
@@ -17,8 +17,8 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/reconci
 FROM gcr.io/distroless/static-debian13:nonroot
 
 COPY --from=build /out/reconcile /reconcile
-# The policy is version-controlled with the reconciler, so it ships in the
-# image. The app state is deployment data and is mounted at run time.
+# The policy ships with the image. The demo state supports file-backed runs;
+# Cloud Run jobs should use -app-gcs for persistent state.
 COPY policy.json /etc/reconcile/policy.json
 COPY demo/app.json /etc/reconcile/state/app.json
 

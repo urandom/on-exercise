@@ -1,5 +1,5 @@
 .git
 bin
-demo
+demo/hr.json
 Dockerfile
 .dockerignore

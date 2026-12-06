@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -125,5 +126,41 @@ func TestRemoteHRRejectsInvalidSnapshot(t *testing.T) {
 
 	if _, err := h.Load(t.Context()); err == nil {
 		t.Fatal("Load succeeded for an empty snapshot, want an error")
+	}
+}
+
+func TestRemoteHRUsesGCPMetadataIdentity(t *testing.T) {
+	srv, headers := recordingServer(t, http.StatusOK, snapshot)
+	var gotAudience string
+	metadata := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Metadata-Flavor"); got != "Google" {
+			t.Errorf("Metadata-Flavor = %q, want Google", got)
+		}
+		gotAudience = r.URL.Query().Get("audience")
+		fmt.Fprint(w, "gcp-test-token")
+	}))
+	t.Cleanup(metadata.Close)
+
+	h := remoteHR{
+		url:              srv.URL + "/snapshot",
+		gcp:              true,
+		client:           srv.Client(),
+		metadataEndpoint: metadata.URL,
+	}
+	if _, err := h.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if gotAudience != srv.URL {
+		t.Errorf("metadata audience = %q, want %q", gotAudience, srv.URL)
+	}
+	if got, want := headers(), []string{"Bearer gcp-test-token"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("Authorization headers = %q, want %q", got, want)
+	}
+}
+
+func TestGCPIdentityAndTokenFileAreMutuallyExclusive(t *testing.T) {
+	h := remoteHR{url: "http://hr.example/snapshot", tokenFile: "token", gcp: true}
+	if _, err := h.Load(t.Context()); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("Load error = %v, want mutually exclusive authentication error", err)
 	}
 }

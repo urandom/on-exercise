@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
@@ -18,13 +19,18 @@ import (
 // misbehaving server cannot exhaust memory.
 const maxSnapshotBytes = 10 << 20
 
+const gcpIdentityTokenEndpoint = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
+
 // remoteHR loads the HR snapshot from an HTTP server. Unlike hr.Loader, it can
 // be loaded any number of times: every Load makes a new request.
 type remoteHR struct {
-	url string
-	// tokenFile, if set, holds the bearer token sent with each request.
+	url       string
 	tokenFile string
+	gcp       bool
 	client    *http.Client
+
+	// metadataEndpoint is injectable for tests; production uses the GCP metadata server.
+	metadataEndpoint string
 }
 
 func (h remoteHR) Load(ctx context.Context) (state.Employees, error) {
@@ -34,7 +40,24 @@ func (h remoteHR) Load(ctx context.Context) (state.Employees, error) {
 	}
 	req.Header.Set("Accept", "application/json")
 
-	if h.tokenFile != "" {
+	switch {
+	case h.gcp && h.tokenFile != "":
+		return nil, errors.New("GCP metadata identity and token-file authentication cannot be combined")
+	case h.gcp:
+		audience, err := gcpIdentityAudience(h.url)
+		if err != nil {
+			return nil, fmt.Errorf("building GCP identity audience: %w", err)
+		}
+		metadataEndpoint := h.metadataEndpoint
+		if metadataEndpoint == "" {
+			metadataEndpoint = gcpIdentityTokenEndpoint
+		}
+		token, err := gcpIdentityToken(ctx, h.client, metadataEndpoint, audience)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+	case h.tokenFile != "":
 		token, err := readToken(h.tokenFile)
 		if err != nil {
 			return nil, err
@@ -65,6 +88,52 @@ func (h remoteHR) Load(ctx context.Context) (state.Employees, error) {
 	}
 
 	return hr.NewLoader(bytes.NewReader(data)).Load(ctx)
+}
+
+func gcpIdentityAudience(requestURL string) (string, error) {
+	u, err := url.Parse(requestURL)
+	if err != nil {
+		return "", err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", errors.New("URL must have an HTTP(S) scheme and host")
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
+func gcpIdentityToken(ctx context.Context, client *http.Client, metadataEndpoint, audience string) (string, error) {
+	endpoint, err := url.Parse(metadataEndpoint)
+	if err != nil {
+		return "", fmt.Errorf("parsing metadata endpoint: %w", err)
+	}
+	query := endpoint.Query()
+	query.Set("audience", audience)
+	endpoint.RawQuery = query.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return "", fmt.Errorf("building metadata request: %w", err)
+	}
+	req.Header.Set("Metadata-Flavor", "Google")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("requesting GCP identity token: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("requesting GCP identity token: metadata server returned %s", resp.Status)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+	if err != nil {
+		return "", fmt.Errorf("reading GCP identity token: %w", err)
+	}
+	token := strings.TrimSpace(string(data))
+	if token == "" {
+		return "", errors.New("GCP metadata server returned an empty identity token")
+	}
+	return token, nil
 }
 
 // readToken reads the bearer token from path. It is called before every

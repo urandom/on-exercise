@@ -52,7 +52,7 @@ The plan goes to stdout. The run log (JSON lines) goes to stderr.
 
 ### Fetching the HR snapshot from a server
 
-With `-hr-url` instead of `-hr`, the snapshot is fetched from a server, and the reconciler runs every `-interval` until it is stopped. If `-token-file` is given, the token in it is sent as a bearer token. The file is read again before every request, because the platform replaces the token before it expires. This tries out the authentication described in the production notes, in a local Kubernetes cluster that is set up in the wi-lab repository.
+With `-hr-url` instead of `-hr`, the snapshot is fetched from a server and the reconciler runs every `-interval` until stopped. If `-token-file` is given, its bearer token is re-read before every request so a rotated Kubernetes token is picked up. Alternatively, `-gcp` obtains an ID token from the GCP metadata server for the HR service audience. These authentication options cannot be combined. Set `-interval=0s` to run once, as for a Cloud Run Job. The `wi-lab` repository contains the matching Kubernetes and GCP lab configurations.
 
 ### Assumptions
 

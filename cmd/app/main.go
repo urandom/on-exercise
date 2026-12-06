@@ -31,7 +31,8 @@ var (
 		"and run every -interval until stopped")
 	fTokenFile = flag.String("token-file", "", "send the token in `FILE` as a bearer token with every "+
 		"-hr-url request; the file is re-read before each request")
-	fInterval = flag.Duration("interval", time.Minute, "time between runs with -hr-url")
+	fInterval = flag.Duration("interval", time.Minute, "time between runs with -hr-url; 0 runs once")
+	fGCP      = flag.Bool("gcp", false, "use a GCP metadata ID token for each -hr-url request")
 
 	// Input files, opened and validated during flag parsing.
 	hrFile, appFile, policyFile *os.File
@@ -84,11 +85,18 @@ func start() error {
 		return run(ctx, hr.NewLoader(hrFile), appFile, policyFile)
 	}
 
-	return loop(ctx, remoteHR{
+	remote := remoteHR{
 		url:       *fHRURL,
 		tokenFile: *fTokenFile,
+		gcp:       *fGCP,
 		client:    &http.Client{Timeout: httpTimeout},
-	})
+	}
+	if *fInterval == 0 {
+		defer appFile.Close()
+		defer policyFile.Close()
+		return run(ctx, remote, appFile, policyFile)
+	}
+	return loop(ctx, remote)
 }
 
 // loop runs the reconciler now and then every -interval until ctx is
@@ -227,7 +235,7 @@ func validateArgs() error {
 	default:
 		// -token-file and -interval only apply to -hr-url; reject them
 		// rather than ignore them, so a typo cannot hide a missing token.
-		for _, name := range []string{"token-file", "interval"} {
+		for _, name := range []string{"token-file", "interval", "gcp"} {
 			if set[name] {
 				errs = append(errs, fmt.Errorf("-%s requires -hr-url", name))
 			}
@@ -250,8 +258,11 @@ func validateRemoteArgs() []error {
 		errs = append(errs, errors.New("-hr-url: missing host"))
 	}
 
-	if *fInterval <= 0 {
-		errs = append(errs, fmt.Errorf("-interval must be positive, got %s", *fInterval))
+	if *fInterval < 0 {
+		errs = append(errs, fmt.Errorf("-interval must not be negative, got %s", *fInterval))
+	}
+	if *fGCP && *fTokenFile != "" {
+		errs = append(errs, errors.New("-gcp and -token-file are mutually exclusive"))
 	}
 
 	// The token is read before every request, but check the path now so a
@@ -319,12 +330,14 @@ func usage() {
 Prints a read-only plan by default. Changes are only written to the
 application state file when -apply is given.
 
-With -hr-url, the HR snapshot is fetched from a server instead of a file,
-and the reconciler runs every -interval until it is stopped.
+With -hr-url, the HR snapshot is fetched from a server instead of a file.
+The reconciler runs every -interval; use -interval=0s to run once. Use -gcp
+for an ID token from the GCP metadata server, or -token-file for a bearer token
+file (these authentication options are mutually exclusive).
 
 Usage:
   %[1]s -hr FILE -app FILE -policy FILE [-apply] [-fail-on EMPLOYEE_ID]
-  %[1]s -hr-url URL [-token-file FILE] [-interval DURATION]
+  %[1]s -hr-url URL [-token-file FILE | -gcp] [-interval DURATION]
       -app FILE -policy FILE [-apply] [-fail-on EMPLOYEE_ID]
 
 Examples:
@@ -335,6 +348,9 @@ Examples:
   %[1]s -hr-url http://hr-server/snapshot -token-file /var/run/secrets/tokens/hr-server \
       -interval 30s -app app.json -policy policy.json
                                      # plan every 30s against the HR server
+  %[1]s -hr-url https://hr-server-...run.app/snapshot -gcp -interval=0s \
+      -app app.json -policy policy.json
+                                     # one GCP-authenticated plan run
 
 Flags:
 `, name)
